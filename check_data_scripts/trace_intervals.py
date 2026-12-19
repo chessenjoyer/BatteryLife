@@ -12,6 +12,7 @@ import pandas as pd
 DATA = Path(__file__).resolve().parents[1] / "assets" / "TraceResults.csv"
 MODELS = ("CPMLP", "CPTransformer", "SegmentedCPU", "AdaptedCPMLP", "FadeNet", "Expanded")
 DATASETS = ("Li-ion", "ZN-coin", "NAion", "CALB")
+SEEDS = (42, 2021, 2024)
 
 # Anonymous IDs in TraceResults.csv, numbered from 1 by sorted eligible filename.
 # These sources have retrospective cleaning rules. UL_PUR has no test cells.
@@ -51,7 +52,7 @@ def verify_li_sources(root):
 def li_sensitivity(frame):
     """Keep predictions and validation choices fixed, removing whole test cells."""
     ids = {cell for group in EXCLUDED.values() for cell in group}
-    expected = pd.MultiIndex.from_product([range(1, 159), [42, 2021, 2024]])
+    expected = pd.MultiIndex.from_product([range(1, 159), SEEDS])
     keys = pd.MultiIndex.from_frame(frame[["cell", "seed"]])
     if not keys.sort_values().equals(expected) or not frame.prefixes.eq(100).all():
         raise ValueError("Expected 158 Li-ion cells with 100 prefixes in each of three runs")
@@ -74,11 +75,12 @@ def results(shared=False):
     return frame
 
 
-def bootstrap(frame, dataset, draws=10000):
+def bootstrap(frame, dataset, draws=10000, models=MODELS):
     """Reuse each sampled cell's multiplicity across seeds, lengths and models."""
-    if frame.duplicated(["cell", "seed"]).any() or set(frame.seed) != {42, 2021, 2024}:
+    if frame.duplicated(["cell", "seed"]).any() or set(frame.seed) != set(SEEDS):
         raise ValueError("Expected one row per cell and run, with all three seeds present")
-    if (frame.prefixes <= 0).any() or not np.isfinite(frame.to_numpy(float)).all():
+    counts = frame[["cell", "prefixes"]].to_numpy(float)
+    if not np.isfinite(frame.to_numpy(float)).all() or (counts <= 0).any() or (counts % 1).any():
         raise ValueError("Invalid counts or scores")
     index = frame.set_index(["cell", "seed"])
 
@@ -96,14 +98,77 @@ def bootstrap(frame, dataset, draws=10000):
     weights = np.vstack([np.ones(len(n)), weights[valid]])
     denominator = weights @ n
     samples = {}
-    for model in MODELS:
+    for model in models:
         errors, hits = matrix(model + "_ape"), matrix(model + "_hits")
-        if (errors < 0).any() or (hits < 0).any() or (hits > n).any():
+        if (errors < 0).any() or (hits < 0).any() or (hits > n).any() or (hits % 1).any():
             raise ValueError(f"Invalid scores for {model}")
         samples[model] = np.column_stack([
             ((weights @ totals) / denominator).mean(axis=1) for totals in (errors, hits)
         ])
     return samples
+
+
+def robust_tables(totals, selection):
+    """Report all validation policies, with paired differences as first minus second."""
+    if not __package__:
+        sys.path.insert(0, str(DATA.parents[1]))
+    from models.TraceRobust import ORIGINAL_RATES, POLICIES, RATES
+
+    models = ("CPMLP", "CPTransformer")
+    names = [f"{model}_{method}" for model in models for method in POLICIES] + ["Expanded"]
+    columns = ["cell", "seed", "prefixes"] + [name + suffix for name in names for suffix in ("_ape", "_hits")]
+    keys = ["dataset", "model", "method", "seed"]
+    fields = ["rate", "epoch", "validation_MAPE"]
+    if not {"dataset", *columns}.issubset(totals) or not totals.columns.is_unique:
+        raise ValueError("Expected paired test scores for every policy and Expanded")
+    if not set(keys + fields).issubset(selection) or not selection.columns.is_unique:
+        raise ValueError("Missing or duplicate validation columns")
+    datasets = [d for d in ("ZN-coin", "NAion") if totals.dataset.eq(d).any()]
+    if not datasets or not totals.dataset.isin(datasets).all():
+        raise ValueError("Expected ZN-coin or NAion test totals")
+    expected = pd.MultiIndex.from_product([datasets, models, POLICIES, SEEDS])
+    choices = selection.set_index(keys)[fields].sort_index().astype(float)
+    if not choices.index.equals(expected.sort_values()):
+        raise ValueError("Expected one validation choice for every dataset, model, policy and seed")
+    four = choices.index.get_level_values("method").str.endswith("4")
+    if (not np.isfinite(choices.to_numpy()).all() or not choices.rate.isin(RATES).all()
+            or not choices.rate[four].isin(ORIGINAL_RATES).all()
+            or not choices.epoch.isin(range(1, 101)).all() or (choices.validation_MAPE < 0).any()):
+        raise ValueError("Invalid validation choice")
+
+    summary, per_seed, effects = [], [], []
+    for dataset in datasets:
+        frame = totals.loc[totals.dataset == dataset, columns]
+        samples = bootstrap(frame, dataset, models=names)
+        splits = list(frame.groupby("seed"))
+        for name, sample in samples.items():
+            model, _, method = name.partition("_")
+            label = dict(dataset=dataset, model=model, method=method)
+            chosen = choices.loc[(dataset, model, method)] if method else None
+            for seed, rows in splits:
+                n = rows.prefixes.sum()
+                settings = chosen.loc[seed].to_dict() if method else {}
+                per_seed.append(dict(**label, seed=seed, **settings, cells=len(rows), prefixes=n,
+                                     test_MAPE=rows[name + "_ape"].sum() / n,
+                                     acc15=rows[name + "_hits"].sum() / n))
+            summary.append(dict(**label, cells=frame.cell.nunique(), valid_draws=len(sample) - 1,
+                                validation_MAPE=chosen.validation_MAPE.mean() if method else np.nan,
+                                test_MAPE=sample[0, 0], acc15=sample[0, 1]))
+            if not method:
+                continue
+            for first in ("Expanded", model + "_original4"):
+                if first == name:
+                    continue
+                delta = (samples[first] - sample) * [1, 100]
+                dm, da = delta[0]
+                low, high = np.quantile(delta[1:], [.025, .975], axis=0)
+                mape, acc = sample[0]
+                effects.append(dict(dataset=dataset, first=first, second=name,
+                                    delta_MAPE=dm, MAPE_low=low[0], MAPE_high=high[0],
+                                    delta_acc_pp=da, acc_low_pp=low[1], acc_high_pp=high[1],
+                                    MAPE_drop_pct=-100 * dm / mape if mape else np.nan,
+                                    relative_acc_gain_pct=da / acc if acc else np.nan))
+    return pd.DataFrame(summary), pd.DataFrame(per_seed), pd.DataFrame(effects)
 
 
 def interval(sample):

@@ -80,7 +80,7 @@ def _split(data, device):
     return x, y, n
 
 
-def _train(cfg, train, val, arm):
+def _train(cfg, train, val, arm, on_epoch=None):
     x, y, lengths = train
     vx, vy, vn = val
     device = x.device
@@ -157,8 +157,11 @@ def _train(cfg, train, val, arm):
             best_pred = p
         elif epoch > 5:
             stale += 1
-            if stale == 5:
+        if on_epoch is not None:
+            if on_epoch(epoch, net, p):
                 break
+        elif stale == 5:
+            break
     net.load_state_dict(state)
     return net, history, best_epoch, best_pred, predict_query
 
@@ -168,15 +171,15 @@ def _fit_arm(cfg, train, val, arm):
     return history[epoch - 1], arm, pred, query
 
 
-def fit_reference(cfg, train, val):
-    """Train a raw-input control. Only the validation MAPE selects its epoch."""
+def fit_reference(cfg, train, val, *, on_epoch=None):
+    """Fit a raw control. An optional validation callback controls when to stop."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train, val = _split(train, device), _split(val, device)
     if np.ptp(train[1]) == 0:
         raise ValueError("Training lifetimes must vary")
     torch.manual_seed(cfg.seed)
     with _precision(device):
-        net, history, epoch, _, _ = _train(cfg, train, val, "raw")
+        net, history, epoch, _, _ = _train(cfg, train, val, "raw", on_epoch)
     return net.cpu(), history, epoch
 
 

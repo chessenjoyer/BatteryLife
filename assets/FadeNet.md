@@ -35,6 +35,10 @@ outputs were saved as decimal float32 values.
 
 ### Refit CPMLP and CPTransformer
 
+The tables here use the original four-rate search. The
+[Zn-ion and Na-ion follow-up](TraceRobust.md) compares five selection rules,
+including two on a wider grid, against the same Expanded predictions.
+
 [train_trace_cp.py](../train_trace_cp.py) trains both original network classes.
 The default refits use the rates selected from the [recorded validation grid](TraceControls.csv).
 To repeat the full search, use `--rates search`. To train one model, add

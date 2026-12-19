@@ -8,7 +8,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from check_data_scripts.trace_intervals import DATA, DATASETS, MODELS, bootstrap, li_sensitivity, results
+from check_data_scripts.trace_intervals import (
+    DATA, DATASETS, MODELS, bootstrap, li_sensitivity, results, robust_tables,
+)
 from check_data_scripts.verify_trace import verify
 
 
@@ -82,6 +84,55 @@ class IntervalTests(unittest.TestCase):
             for name in MODELS:
                 means = totals[[name + "_ape", name + "_hits"]].div(totals.prefixes, axis=0).mean()
                 np.testing.assert_allclose(observed[name][0], means)
+
+
+class RobustTableTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        keys = ["dataset", "cell", "seed", "prefixes"]
+        totals = pd.read_csv(DATA.with_name("TraceRobustTest.csv"), float_precision="round_trip")
+        expanded = results()[keys + ["Expanded_ape", "Expanded_hits"]]
+        cls.totals = totals.merge(expanded, on=keys, how="left", validate="one_to_one")
+        cls.choices = pd.read_csv(DATA.with_name("TraceRobustChoices.csv"), float_precision="round_trip")
+
+    def test_paired_results_for_every_policy(self):
+        summary, by_seed, effects = robust_tables(self.totals.sample(frac=1, random_state=42),
+                                                 self.choices.sample(frac=1, random_state=42))
+        self.assertEqual((len(summary), len(by_seed), len(effects)), (22, 66, 36))
+        for dataset, cells, draws in [("ZN-coin", 49, 10000), ("NAion", 10, 9972)]:
+            rows = summary[summary.dataset == dataset]
+            self.assertTrue(rows.cells.eq(cells).all())
+            self.assertTrue(rows.valid_draws.eq(draws).all())
+        key = ("NAion", "CPTransformer", "joint4")
+        score = summary.set_index(["dataset", "model", "method"]).loc[key]
+        np.testing.assert_allclose(score[["validation_MAPE", "test_MAPE", "acc15"]],
+                                   [.163679398293041, .32197602326738767, .184], rtol=0, atol=1e-12)
+        run = by_seed.set_index(["dataset", "model", "method", "seed"]).loc[(*key, 2024)]
+        np.testing.assert_allclose(run[["rate", "epoch", "prefixes", "test_MAPE", "acc15"]],
+                                   [5e-5, 10, 500, .2332552476742477, .352], rtol=0, atol=1e-12)
+        paired = effects.set_index(["dataset", "first", "second"])
+        np.testing.assert_allclose(paired.loc["NAion", "Expanded", "CPTransformer_joint4"], [
+            -.11536213297892145, -.15950657126139825, -.06358275025834871,
+            25.8, 1.25, 57.941388888888895, 35.829417298914215, 140.2173913043478,
+        ], rtol=0, atol=1e-10)
+        np.testing.assert_allclose(paired.loc["ZN-coin", "CPTransformer_original4", "CPTransformer_joint4"], [
+            -.01909888190883824, -.10425925600708028, .059578615007781555,
+            .9298245614035083, -6.066960784313721, 8.509096109839806, 3.538757962232189, 3.9218588130827277,
+        ], rtol=0, atol=1e-10)
+
+    def test_single_dataset_requires_paired_seeds_and_valid_scores(self):
+        rows = self.totals.query("dataset == 'NAion'")
+        choices = self.choices.query("dataset == 'NAion'")
+        self.assertEqual(len(robust_tables(rows, choices)[0]), 11)
+        for invalid in [choices.iloc[1:], pd.concat([choices, choices.iloc[:1]]),
+                        choices.assign(validation_MAPE=np.nan), choices.assign(epoch=0)]:
+            with self.assertRaises(ValueError):
+                robust_tables(rows, invalid)
+        for invalid in [rows[rows.seed != 42], pd.concat([rows, rows.iloc[:1]]),
+                        rows.drop(columns="Expanded_hits"), rows.assign(CPMLP_joint4_hits=101),
+                        rows.assign(CPTransformer_mean6_ape=-1)]:
+            with self.assertRaises(ValueError):
+                robust_tables(invalid, choices)
 
 
 if __name__ == "__main__":

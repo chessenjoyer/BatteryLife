@@ -41,7 +41,7 @@ def write_validation(output_dir, dataset, seeds, names, choices, plans):
     (out / "validation.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
 
-def write_test(output_dir, dataset, blocks, names, cell_ids, plans=None):
+def test_totals(dataset, blocks, names, cell_ids, plans=None):
     """Number eligible test filenames from one, in sorted order across selected seeds."""
     files = sorted({file for s in blocks for file in cell_ids[s]})
     index = {file: i for i, file in enumerate(files, 1)}
@@ -74,7 +74,11 @@ def write_test(output_dir, dataset, blocks, names, cell_ids, plans=None):
             table[method + "_ape"] = np.add.reduceat(error, starts)
             table[method + "_hits"] = np.add.reduceat(error <= .15, starts, dtype=np.int64)
         tables.append(table)
+    return pd.concat(tables).sort_values(["cell", "seed"])
+
+
+def write_test(output_dir, dataset, blocks, names, cell_ids, plans=None):
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    totals = pd.concat(tables).sort_values(["cell", "seed"])
+    totals = test_totals(dataset, blocks, names, cell_ids, plans)
     totals.to_csv(out / "test.csv", index=False, float_format="%.16g", lineterminator="\n")

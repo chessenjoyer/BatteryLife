@@ -149,6 +149,10 @@ For Li-ion use `MIX_large` and omit `--seed` for the three-run comparison.
 The benchmark covers labelled cells with lifetimes above 100 cycles. Some source
 datasets use [retrospective cleaning](./assets/FadeNet.md#li-ion-sensitivity).
 
+For Zn-ion and Na-ion, see the [six-rate CPMLP and CPTransformer comparison](./assets/TraceRobust.md).
+Run `python check_data_scripts/replay_trace_robust.py` to repeat validation selection
+and compare against the fixed ensemble using only NumPy and pandas.
+
 ### Evaluate the model
 
 If you want to evaluate a model in detail. We have provided the evaluation script. You can use it as follows:
