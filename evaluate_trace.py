@@ -37,7 +37,7 @@ def unpack(dataset):
     return curves, life, lengths
 
 
-def load_split(root, name, seed):
+def load_split(root, name, seed, *, traces=True):
     dataset = name if name == "MIX_large" or seed == 2021 else f"{name}{seed}"
     args = SimpleNamespace(root_path=root, dataset=dataset, seq_len=1,
                            charge_discharge_length=300, early_cycle_threshold=100,
@@ -54,7 +54,7 @@ def load_split(root, name, seed):
     @lru_cache(maxsize=1)
     def load_query(part):
         x, y, lengths = unpack(Dataset_original(args, flag=part, **scalers))
-        return x, y, lengths, trace_predictions(*reference, x)
+        return x, y, lengths, trace_predictions(*reference, x) if traces else None
 
     return dataset, reference, load_query
 
@@ -107,11 +107,67 @@ def print_weights(seed, plan, names):
         print("Validation weights", seed, label, active, flush=True)
 
 
+def run_expanded(args, seeds):
+    """Train all candidates and select weights before requesting test data."""
+    import torch
+    from models import TraceExpanded
+
+    torch.set_num_threads(2)
+    names = ("FadeNet",) if args.fade else TRACE_NAMES + TREE_NAMES + TraceExpanded.EXPANDED_NAMES
+    fixed = args.dataset == "MIX_large" and args.seed is None
+    order = (2021, 42, 2024) if fixed else seeds
+    splits, fitted, validation, plans = {}, {}, {}, {}
+    choices = None
+
+    def block(split, part, seed, extra):
+        if args.fade:
+            _, y, n, _ = split[2](part)
+            k = np.concatenate([np.arange(1, count + 1) for count in n])
+            return extra, np.repeat(y, n), k
+        cpu, y, k = forecast(split, part, seed, True)
+        return np.column_stack([cpu, extra]), y, k
+
+    for seed in order:
+        if not fixed or seed == 2021:
+            split = load_split(args.root_path, args.dataset, seed, traces=not args.fade)
+        splits[seed] = split
+        selected, pred, fitted[seed] = TraceExpanded.fit(
+            split[1], split[2]("val")[:3], seed, args.dataset,
+            choices=choices if fixed else None, fade_only=args.fade,
+        )
+        print("Validation choices", seed, selected, flush=True)
+        if fixed and seed != 2021:
+            if selected != choices:
+                raise ValueError("Fixed-split choices changed between seeds")
+            continue
+        choices = selected
+        validation[seed] = block(split, "val", seed, pred)
+        if args.expanded:
+            plans[seed] = fit_blends([validation[seed]])
+            print_weights(seed, plans[seed], names)
+
+    print("Validation: seed, model, prefixes, MAPE, 15%-Acc")
+    summarize(validation, names, plans)
+    if fixed and plans:
+        plans = dict.fromkeys(seeds, plans[2021])
+    test = {}
+    for seed in seeds:
+        split = splits[seed]
+        x, _, lengths, _ = split[2]("test")
+        extra = fitted[seed](x, lengths)
+        test[seed] = block(split, "test", seed, extra)
+    print("Test: seed, model, prefixes, MAPE, 15%-Acc")
+    summarize(test, names, plans)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root_path", default="./dataset")
     parser.add_argument("--dataset", choices=DATASETS, default="CALB")
-    parser.add_argument("--ensemble", action="store_true", help="Also fit both validation blends")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ensemble", action="store_true", help="Also fit both validation blends")
+    mode.add_argument("--fade", action="store_true", help="Train and evaluate standalone FadeNet")
+    mode.add_argument("--expanded", action="store_true", help="Fit 14 candidates including FadeNet and both blends")
     parser.add_argument("--seed", type=int, choices=SEEDS, help="Fit and evaluate only this seed")
     parser.add_argument("--cpmlp", help="CPMLP checkpoint directory, use {seed} for multiple runs")
     parser.add_argument("--cptransformer", help="CPTransformer checkpoint directory, same convention")
@@ -121,6 +177,8 @@ def main():
     checkpoints = {name: path for name, path in paths.items() if path}
     if checkpoints and not args.ensemble:
         parser.error("Use --ensemble when adding CP checkpoints")
+    if args.fade or args.expanded:
+        return run_expanded(args, seeds)
     if not args.seed and any("{seed}" not in path for path in checkpoints.values()):
         parser.error("Provide --seed or include {seed} in each checkpoint directory")
     if checkpoints:
