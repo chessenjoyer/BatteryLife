@@ -1,6 +1,10 @@
 import contextlib
+import csv
 import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,6 +12,7 @@ import numpy as np
 
 from data_provider.data_loader import Dataset_original
 from evaluate_trace import forecast, load_split, main, metrics, unpack
+from models.TraceResults import write_test
 
 
 class LoaderTests(unittest.TestCase):
@@ -76,6 +81,7 @@ class LoaderTests(unittest.TestCase):
             calls.append(flag)
             return SimpleNamespace(
                 train_files=["a"], val_files=["b"], test_files=["c"],
+                eligible_files=[flag + ".pkl"],
                 return_label_scaler=lambda: None, return_life_class_scaler=lambda: None,
                 total_curve_attn_masks=[[1]],
                 total_charge_discharge_curves=[np.zeros((1, 3, 20))],
@@ -83,12 +89,15 @@ class LoaderTests(unittest.TestCase):
             )
 
         with patch("evaluate_trace.Dataset_original", side_effect=dataset):
-            split = load_split(".", "MIX_large", 2021)
+            ids = {}
+            split = load_split(".", "MIX_large", 2021, cell_ids=ids)
             _, val_y, _ = forecast(split, "val", 2021, False)
             self.assertEqual(val_y.item(), labels["val"])
+            self.assertEqual(ids, {"train": ("train.pkl",), "val": ("val.pkl",)})
             for seed in (42, 2021, 2024):
                 _, test_y, _ = forecast(split, "test", seed, False)
                 self.assertEqual(test_y.item(), labels["test"])
+            self.assertEqual(ids["test"], ("test.pkl",))
         self.assertEqual(calls, ["train", "val", "test"])
 
     def test_fixed_split_weights_are_frozen_before_test(self):
@@ -115,6 +124,53 @@ class LoaderTests(unittest.TestCase):
         self.assertIn("Validation weights 2021 Global", before)
         self.assertEqual(before, changed_before)
         self.assertNotEqual(after, changed_after)
+
+
+class ResultTests(unittest.TestCase):
+    def test_cell_totals_share_ids_between_rotating_seeds(self):
+        ids = {42: ["c", "a"], 2021: ["b", "c"]}
+        block = np.array([[115.], [140.], [60.]]), np.full(3, 100.), np.array([1, 2, 1])
+        blocks = dict.fromkeys(ids, block)
+        with tempfile.TemporaryDirectory() as out:
+            write_test(out, "CALB", blocks, ["CPMLP"], ids)
+            with (Path(out) / "test.csv").open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([(r["cell"], r["seed"]) for r in rows],
+                             [("1", "42"), ("2", "2021"), ("3", "42"), ("3", "2021")])
+            self.assertEqual([int(r["prefixes"]) for r in rows], [1, 2, 2, 1])
+            self.assertEqual([int(r["CPMLP_hits"]) for r in rows], [0, 1, 1, 0])
+            np.testing.assert_allclose([float(r["CPMLP_ape"]) for r in rows], [.4, .55, .55, .4])
+            with self.assertRaisesRegex(ValueError, "filename"):
+                write_test(out, "CALB", blocks, ["CPMLP"], {**ids, 42: ["a", "a"]})
+
+    def test_fixed_split_exports_selection_before_test(self):
+        def load(root, dataset, seed, *, cell_ids):
+            return cell_ids
+
+        def predict(files, part, seed, ensemble, checkpoints):
+            if part == "test":
+                self.assertTrue((out / "validation.json").exists())
+                files["test"] = ["private.pkl"]
+            return np.full((1, 9), 200.), np.array([200.]), np.array([1])
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            args = ["evaluate_trace.py", "--dataset", "MIX_large", "--ensemble", "--output_dir", folder]
+            with patch("sys.argv", args), patch("evaluate_trace.load_split", side_effect=load), \
+                    patch("evaluate_trace.forecast", side_effect=predict), contextlib.redirect_stdout(io.StringIO()):
+                main()
+            runs = json.loads((out / "validation.json").read_text())["runs"]
+            self.assertEqual(set(runs), {"42", "2021", "2024"})
+            for run in runs.values():
+                self.assertEqual(run["selection_seed"], 2021)
+                self.assertEqual(run["weights"]["1-10"], {"Trace-Kernel": 1.0})
+            text = (out / "test.csv").read_text()
+            self.assertNotIn("private.pkl", text)
+            self.assertEqual(text.count("Li-ion,1,"), 3)
+            self.assertIn("SegmentedCPU_ape", text)
+            with patch("sys.argv", args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main()
+            self.assertEqual((out / "test.csv").read_text(), text)
 
 
 if __name__ == "__main__":

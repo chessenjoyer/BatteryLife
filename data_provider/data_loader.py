@@ -331,6 +331,7 @@ class Dataset_original(Dataset):
         total_cj_aug_charge_discharge_curves = []
         total_seen_unseen_IDs = []
 
+        self.eligible_files = []
         for file_name in tqdm(self.files):
             if file_name not in split_recorder.MICH_EXP_test_files and file_name not in split_recorder.MICH_EXP_train_files and file_name not in split_recorder.MICH_EXP_val_files:
                 dataset_id = datasetName2ids[file_name.split('_')[0]]
@@ -356,6 +357,7 @@ class Dataset_original(Dataset):
             total_labels += labels 
             total_dataset_ids += [dataset_id for _ in range(len(labels))]
             # total_center_vector_indices += [center_vector_index for _ in range(len(labels))]
+            self.eligible_files.append(file_name)
             unique_labels.append(eol)
             if self.flag == 'test':
                 seen_unseen_id = self.unseen_seen_record[file_name]

@@ -1,4 +1,4 @@
-"""Fit the original CPMLP with validation-selected input and target transforms."""
+"""One training loop for the two CP controls and the adapted CPMLP."""
 
 import copy
 from contextlib import contextmanager
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from models import CPMLP
+from models import CPMLP, CPTransformer
 from models.TraceCP import cp_predictions
 
 
@@ -24,16 +24,28 @@ SETTINGS = {
     "CALB2021": (16, 32, 32, 12, 6, 0.1),
     "CALB2024": (16, 256, 128, 12, 6, 0.0),
 }
+TRANSFORMER_SETTINGS = {
+    "MIX_large": (256, 256, 64, 1, 12, 0.0),
+    "ZN-coin": (64, 64, 128, 1, 11, 0.0),
+    "NAion": (32, 128, 128, 4, 9, 0.1),
+    "CALB42": (128, 256, 256, 6, 7, 0.05),
+    "CALB2021": (16, 64, 256, 9, 9, 0.1),
+    "CALB2024": (8, 128, 256, 7, 6, 0.0),
+}
 
 
-def _config(dataset, seed):
+def config(dataset, seed, model="CPMLP", learning_rate=LR):
     key = f"CALB{seed}" if dataset == "CALB" else dataset
-    if key not in SETTINGS:
-        raise ValueError(f"No CPMLP configuration for {dataset}, seed {seed}")
-    batch, width, ff, intra, inter, dropout = SETTINGS[key]
+    settings = {"CPMLP": SETTINGS, "CPTransformer": TRANSFORMER_SETTINGS}
+    if key not in settings.get(model, {}):
+        raise ValueError(f"No {model} configuration for {dataset}, seed {seed}")
+    batch, width, ff, intra, inter, dropout = settings[model][key]
+    split = dataset if dataset == "MIX_large" or seed == 2021 else f"{dataset}{seed}"
     return SimpleNamespace(batch_size=batch, d_model=width, d_ff=ff, e_layers=intra,
                            d_layers=inter, dropout=dropout, early_cycle_threshold=100,
-                           charge_discharge_length=300)
+                           charge_discharge_length=300, seq_len=1, output_num=1,
+                           factor=3, n_heads=4, activation="relu", model=model,
+                           seed=seed, dataset=split, learning_rate=learning_rate)
 
 
 @contextmanager
@@ -68,11 +80,12 @@ def _split(data, device):
     return x, y, n
 
 
-def _fit_arm(cfg, train, val, arm):
+def _train(cfg, train, val, arm):
     x, y, lengths = train
     vx, vy, vn = val
     device = x.device
-    net = CPMLP.Model(cfg).to(device)
+    network = {"CPMLP": CPMLP, "CPTransformer": CPTransformer}[cfg.model]
+    net = network.Model(cfg).to(device)
     steps = torch.arange(x.shape[1], device=device)
     positions = torch.nonzero(steps < torch.as_tensor(lengths, device=device)[:, None])
     log_target = arm in ("log", "scaled_log")
@@ -100,7 +113,7 @@ def _fit_arm(cfg, train, val, arm):
             return predict((curves - mean) / std if scaled else curves, n)
 
     gpu = device.type == "cuda"
-    opt = torch.optim.Adam(net.parameters(), lr=LR, fused=gpu, capturable=gpu)
+    opt = torch.optim.Adam(net.parameters(), lr=cfg.learning_rate, fused=gpu, capturable=gpu)
     size = min(cfg.batch_size, len(positions))
     ids = torch.empty(size, dtype=torch.long, device=device)
 
@@ -114,6 +127,7 @@ def _fit_arm(cfg, train, val, arm):
         opt.step()
 
     best = np.inf
+    history = []
     stale = updates = 0
     graph = None
     for epoch in range(1, 101):
@@ -134,9 +148,11 @@ def _fit_arm(cfg, train, val, arm):
         p = predict(vx, vn)
         mape = np.mean(np.abs(p - truth) / truth)
         if not np.isfinite(mape):
-            raise FloatingPointError(f"Nonfinite CPMLP validation error for {arm}")
+            raise FloatingPointError(f"Nonfinite {cfg.model} validation error for {arm}")
+        history.append(float(mape))
         if mape <= best:
             best, stale = mape, 0
+            best_epoch = epoch
             state = copy.deepcopy(net.state_dict())
             best_pred = p
         elif epoch > 5:
@@ -144,7 +160,24 @@ def _fit_arm(cfg, train, val, arm):
             if stale == 5:
                 break
     net.load_state_dict(state)
-    return best, arm, best_pred, predict_query
+    return net, history, best_epoch, best_pred, predict_query
+
+
+def _fit_arm(cfg, train, val, arm):
+    _, history, epoch, pred, query = _train(cfg, train, val, arm)
+    return history[epoch - 1], arm, pred, query
+
+
+def fit_reference(cfg, train, val):
+    """Train a raw-input control. Only the validation MAPE selects its epoch."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    train, val = _split(train, device), _split(val, device)
+    if np.ptp(train[1]) == 0:
+        raise ValueError("Training lifetimes must vary")
+    torch.manual_seed(cfg.seed)
+    with _precision(device):
+        net, history, epoch, _, _ = _train(cfg, train, val, "raw")
+    return net.cpu(), history, epoch
 
 
 def fit(train, val, seed, choice=None, *, dataset="ZN-coin"):
@@ -156,7 +189,7 @@ def fit(train, val, seed, choice=None, *, dataset="ZN-coin"):
     """
     if choice is not None and choice not in ARMS:
         raise ValueError(f"Expected a CPMLP transform from {ARMS}")
-    cfg = _config(dataset, seed)
+    cfg = config(dataset, seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train, val = _split(train, device), _split(val, device)
     if np.ptp(train[1]) == 0:

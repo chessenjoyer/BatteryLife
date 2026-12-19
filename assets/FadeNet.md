@@ -2,32 +2,86 @@
 
 [Setup and CPU baselines](TraceKernel.md) · [Evaluation script](../evaluate_trace.py)
 
-### Run the new models
+### Train and check the comparison
 
-Use the same processed v12 data layout as above. For MIX_large the loader needs write access to build total_MICH unless it already exists. The first command trains
-only FadeNet. The second trains it as part of the 14-candidate ensemble.
+Use the [processed v12 layout](TraceKernel.md#try-it-on-calb) and run from the repository root.
+Use a new directory for each run. These commands fit the two controls and the 14-candidate
+ensemble on the same Li-ion splits.
 
 ~~~sh
-python evaluate_trace.py --dataset CALB --fade
-python evaluate_trace.py --dataset CALB --expanded
+python train_trace_cp.py --dataset MIX_large --output_dir outs/li-cp
+python evaluate_trace.py --dataset MIX_large --expanded --output_dir outs/li-expanded
+python check_data_scripts/verify_trace.py outs/li-cp outs/li-expanded
 ~~~
 
-Replace CALB with MIX_large, ZN-coin or NAion for the other three datasets.
-For a single split, add `--seed 42`. Use the separate `--ensemble` mode for the
-original nine-candidate CPU results or to supply existing CP checkpoints.
+Replace `MIX_large` with `ZN-coin`, `NAion` or `CALB` and change the output directories
+for the other comparisons. Add `--root_path /path/to/data` to either training command
+for a different data root. The loader needs write access to build `total_MICH` for
+Li-ion unless it already exists. Use `--fade` for FadeNet alone or `--ensemble`
+for the [nine CPU candidates and optional checkpoints](TraceKernel.md#optional-cp-checkpoints).
+
+**Omit `--seed` to reproduce the tables.** On Li-ion, a single Expanded run selects its
+own configuration. The three-run command makes those choices once on seed 2021
+validation. Each neural fit selects its own stopping epoch. A single run on a
+rotating dataset also numbers a smaller set of test cells.
+
+Both runners write `validation.json` before scoring test data, followed by `test.csv`.
+The CSV contains sums of absolute percentage errors (fractions) and hit counts per
+cell and seed. Anonymous IDs start at 1 in the sorted union of eligible test
+filenames for the requested runs. The verifier checks the three-seed cell IDs,
+prefix counts, hits and error sums against [TraceResults.csv](TraceResults.csv).
+It allows an absolute tolerance of 1e-5 on each sum because the archived Retrieval
+outputs were saved as decimal float32 values.
+
+### Refit CPMLP and CPTransformer
+
+[train_trace_cp.py](../train_trace_cp.py) trains both original network classes.
+The default refits use the rates selected from the [recorded validation grid](TraceControls.csv).
+To repeat the full search, use `--rates search`. To train one model, add
+`--model CPMLP` or `--model CPTransformer`.
+
+~~~sh
+python train_trace_cp.py --dataset NAion --rates search --output_dir outs/na-grid
+python check_data_scripts/verify_trace.py outs/na-grid
+~~~
+
+Each trial starts from the same seed within a split. The model sees voltage, current
+and capacity through the completed cycle k. Later inputs are zeroed. The raw controls
+use Adam and MSE on cell lifetimes standardized with training-cell statistics. The
+loop drops the last incomplete batch. Validation MAPE in cycles selects an epoch,
+with a cap of 100 epochs and a stop after five consecutive misses counted from epoch 6.
+Equal minima retain the later checkpoint. Rates are 5e-5, 5e-4, 1e-3 and 5e-3.
+A tie between rates retains the smaller rate.
+
+On Li-ion the search uses seed 2021 validation, then refits seeds 42 and 2024 at
+the selected rate. The other datasets select separately for each split. In total
+the grid contains 80 fits and four additional fixed-rate Li-ion refits.
+The runner saves each winning `args.json` and `model.safetensors` under
+`<output_dir>/<model>_<seed>/`. The [ensemble runner](TraceKernel.md#optional-cp-checkpoints)
+can read these directories directly. CPMLP-adapted in Expanded has its own search
+over four transformations at a fixed 5e-5 rate.
+
+The [architectures](Selected_hyperparameters.md) use the authors' two-process
+global batch on a single device. The reference runs used an RTX 4060 Laptop GPU,
+PyTorch 2.11.0+cu128, NumPy 1.26.4 and scikit-learn 1.4.2, with TF32, fused Adam
+and CUDA graphs. The repository pins PyTorch 2.4.1. Different kernels, devices or
+batch orders can change a checkpoint or a hit near the 15% boundary.
+The verifier checks strict reproducibility of the recorded CP runs, including
+the selected tensor hashes, epochs and [input hashes](TraceInputs.csv).
+Input hashes cover the ordered curves, EOL and lengths in contiguous little-endian
+float32, float64 and int64 arrays. Tensor hashes cover sorted parameter names and
+their contiguous bytes. No weights or battery curves are bundled.
 
 ### Check the published calculations without retraining
 
 ~~~sh
 python check_data_scripts/trace_intervals.py
+python check_data_scripts/trace_intervals.py --li-sensitivity
+python check_data_scripts/trace_intervals.py --shared-rate
 ~~~
 
-This command reads [per-cell test summaries](TraceResults.csv) with NumPy and
-pandas. Each row contains an anonymous cell index shared across seeds within
-a dataset, the seed, a prefix count, and the sum of absolute relative errors
-and number of hits per model. The script recomputes means, relative gains and
-paired intervals. It checks score aggregation only. The prefix-level training
-data, forecasts and checkpoints are separate from this table.
+These commands only require NumPy, pandas and the bundled tables. To verify the
+exclusion list against the v12 labels, add `--root_path ./dataset` to the second command.
 
 ## FadeNet
 
@@ -102,7 +156,9 @@ own choices, so omit the seed for the three-run comparison.
 
 ## Matched test results
 
-**The expanded ensemble had lower mean MAPE and higher mean 15%-Acc than both tuned CPMLP and CPTransformer on all four BatteryLife v12 datasets.** Standalone FadeNet was strongest among these five methods on Zn-ion and had the lowest mean MAPE on Na-ion. On CALB it trailed both CP networks.
+**Expanded had lower mean MAPE and higher mean 15%-Acc than the two individual CP controls on all four processed v12 datasets.** On Zn-ion, FadeNet alone led the five methods below on both metrics. On CALB, Segmented CPU had the lowest MAPE.
+
+**Scope.** The loader keeps labelled cells with EOL above 100 cycles. At k the models see the first k completed, processed cycles. Some original source scripts use later measurements when cleaning earlier records. The results describe this benchmark and exclude early failures. They cannot establish performance on a live raw stream or in a new laboratory.
 
 Each entry shows **MAPE ↓ / 15%-Acc ↑** over the same prefixes for seeds 42, 2021 and 2024.
 
@@ -114,6 +170,65 @@ Each entry shows **MAPE ↓ / 15%-Acc ↑** over the same prefixes for seeds 42,
 | CALB | 0.1477 / 65.78% | 0.1411 / 67.86% | **0.1324** / 69.94% | 0.1871 / 64.37% | 0.1338 / **72.42%** |
 
 The CPMLP and CPTransformer scores come from local reruns with validation-selected learning rates on processed v12. The published v4 leaderboard is unchanged. For Li-ion the fixed split has 158 test cells. The rotating Zn-ion, Na-ion and CALB splits cover 49, 10 and 11 distinct test cells in total. The same cell may occur in multiple runs.
+
+On Li-ion the previous Global blend with both CP networks scored 0.15277 / 68.37%. The MAPE difference was −0.00366 [−0.01807, +0.00910] and the 15%-Acc difference was −2.09 pp [−5.84, +1.65] (Expanded minus Global). Both intervals include zero, as do both comparisons against Segmented CPU. The lead over individual CP networks does not extend to every ensemble.
+
+### Li-ion sensitivity
+
+The [loader](../data_provider/data_loader.py) requires a known lifetime above 100 cycles.
+Of 843 assigned cells, six had missing labels and 14 had EOL at or before cycle 100.
+The remaining 503 train, 162 validation and 158 test cells each contribute 100 prefixes.
+At k, features use only the first k **processed, completed** cycles. The benchmark
+excludes early failures and cannot establish performance during an unfinished cycle.
+
+Some source scripts use later measurements to decide which earlier records to keep
+or replace. [RWTH](../process_scripts/preprocess_RWTH.py#L200-L208) checks a forward
+median. [CALCE](../process_scripts/preprocess_CALCE.py#L87-L99) uses a centered filter
+and a threshold from the full series. Other examples include
+[HNEI](../process_scripts/preprocess_HNEI.py#L97-L170),
+[MICH_EXP](../process_scripts/preprocess_MICH_EXP.py#L129-L199),
+[SNL](../process_scripts/preprocess_SNL.py#L166-L199) and
+[UL_PUR](../process_scripts/preprocess_UL_PUR.py#L103-L165).
+
+For a post hoc sensitivity check we omitted every test cell from those sources.
+The 24 exclusions comprise SNL (10), RWTH (9), CALCE (2), HNEI (2) and MICH_EXP (1).
+UL_PUR had no test cells. Source membership flags a possible dependency. We do not
+know which individual curves changed during the release build.
+
+| Li-ion test set | CPMLP | CPTransformer | Expanded |
+| --- | ---: | ---: | ---: |
+| All 158 cells | 0.18921 / 59.54% | 0.17630 / 60.56% | 0.14911 / 66.28% |
+| Remaining 134 cells | 0.18233 / 60.19% | 0.17397 / 60.47% | 0.14864 / 67.18% |
+
+The second row reuses the same fitted models, validation choices and weights.
+It covers 40,200 predictions across seeds. Expanded minus CPTransformer was
+−0.02533 MAPE [−0.04188, −0.00868] and +6.72 pp [+1.27, +12.23].
+Against CPMLP the differences were −0.03369 [−0.05349, −0.01470] and
++7.00 pp [+0.84, +12.97]. Training still includes retrospectively processed sources.
+Confirming raw-stream causality would require rebuilding every split from prefixes of raw signals.
+
+At k = 100 the nearest training curve for every Li-ion test cell came from the
+same source, identified by filename prefix. Testing transfer to new laboratories
+would require holding out whole sources. The same test cells were examined in earlier
+experiments. The paired intervals condition on the trained models and fixed splits.
+
+### Sensitivity to a common learning rate
+
+The [training guide](Model_training.md#zn-ion) averages validation performance over
+three runs on rotating splits. Some cells in one validation set occur in another
+test set. Our main comparison uses split-specific selection. The following diagnostic
+applies the mean-validation rule only to the CP learning rates. Expanded retains
+its split-specific choices and weights. Only two seed-2021 CPTransformer fits change.
+
+| Dataset | Shared rate | CPTransformer | Expanded | Δ MAPE [95% CI] | Δ 15%-Acc, pp [95% CI] |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zn-ion | 0.005 | 0.43294 / 27.11% | 0.27526 / 58.09% | −0.15768 [−0.31311, +0.02974] | +30.98 [+13.30, +47.82] |
+| Na-ion | 5e-5 | 0.28153 / 26.00% | 0.20661 / 44.20% | −0.07492 [−0.11950, −0.02665] | +18.20 [−4.03, +40.56] |
+
+The differences are Expanded minus CPTransformer. The interval includes zero for
+Zn-ion MAPE and Na-ion accuracy under this rule. Use `--rates shared` in the
+training script to refit at the common rates from the recorded validation grid.
+The interval script reads the [changed per-cell scores](TraceShared.csv).
 
 ### Relative gains and paired intervals
 

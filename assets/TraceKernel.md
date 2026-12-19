@@ -90,8 +90,10 @@ beyond the range of its training lifetimes.
 
 ## Optional CP checkpoints
 
-If you already [trained](Model_training.md) CPMLP or CPTransformer, you can add either
-or both to the same validation search. Each directory must contain `args.json` and
+To reproduce the v12 controls, [train CPMLP and CPTransformer](FadeNet.md#refit-cpmlp-and-cptransformer)
+with `python train_trace_cp.py --dataset MIX_large --output_dir checkpoints`.
+You can also add compatible [existing checkpoints](Model_training.md) to the same
+validation search. Each directory must contain `args.json` and
 `model.safetensors` from the corresponding run. Use the same processed data release
 and split for training and evaluation. The runner checks the model, split name, seed
 and input dimensions. The checkpoint metadata does not identify the data release.

@@ -132,14 +132,22 @@ sh ./train_eval_scripts/CPTransformer.sh
 ```
 
 You can also run [TraceKernel and its ensembles](./assets/TraceKernel.md) on CALB using a CPU.
-The [FadeNet guide](./assets/FadeNet.md) covers the standalone network, the expanded
-ensemble and paired comparisons against CPMLP and CPTransformer on processed v12.
+For the [processed v12 comparison](./assets/FadeNet.md), the first two commands below
+recompute intervals from per-cell scores without downloading data. The remaining
+commands train on the processed files. Use a fresh output directory for each run.
 
 ```sh
+python check_data_scripts/trace_intervals.py
+python check_data_scripts/trace_intervals.py --li-sensitivity
 sh ./train_eval_scripts/TraceKernel.sh CALB
-python evaluate_trace.py --dataset CALB --fade
-python evaluate_trace.py --dataset CALB --expanded
+python train_trace_cp.py --dataset CALB --output_dir outs/calb-cp
+python evaluate_trace.py --dataset CALB --expanded --output_dir outs/calb-expanded
+python check_data_scripts/verify_trace.py outs/calb-cp outs/calb-expanded
 ```
+
+For Li-ion use `MIX_large` and omit `--seed` for the three-run comparison.
+The benchmark covers labelled cells with lifetimes above 100 cycles. Some source
+datasets use [retrospective cleaning](./assets/FadeNet.md#li-ion-sensitivity).
 
 ### Evaluate the model
 

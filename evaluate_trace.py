@@ -2,6 +2,7 @@
 
 import argparse
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,7 @@ import numpy as np
 from data_provider.data_loader import Dataset_original
 from models.TraceBlend import apply_blends, fit_blends
 from models.TraceKernel import TRACE_NAMES, TREE_NAMES, trace_predictions, tree_predictions
+from models.TraceResults import named_weights, write_test, write_validation
 
 
 SEEDS = (42, 2021, 2024)
@@ -37,7 +39,8 @@ def unpack(dataset):
     return curves, life, lengths
 
 
-def load_split(root, name, seed, *, traces=True):
+def load_split(root, name, seed, *, traces=True, cell_ids=None):
+    """Optionally record eligible filenames in curve order as each partition loads."""
     dataset = name if name == "MIX_large" or seed == 2021 else f"{name}{seed}"
     args = SimpleNamespace(root_path=root, dataset=dataset, seq_len=1,
                            charge_discharge_length=300, early_cycle_threshold=100,
@@ -46,14 +49,23 @@ def load_split(root, name, seed, *, traces=True):
     files = train.train_files + train.val_files + train.test_files
     if len(set(files)) != len(files):
         raise ValueError(f"Duplicated cell ID in {dataset}")
-    reference = unpack(train)
+
+    def read(data, part):
+        x, y, lengths = unpack(data)
+        if cell_ids is not None:
+            if len(data.eligible_files) != len(y):
+                raise ValueError(f"Filename and curve counts differ for {dataset} {part}")
+            cell_ids[part] = tuple(data.eligible_files)
+        return x, y, lengths
+
+    reference = read(train, "train")
     scalers = dict(label_scaler=train.return_label_scaler(),
                    life_class_scaler=train.return_life_class_scaler())
 
     # MIX_large uses the same cells and deterministic traces for every forest seed.
     @lru_cache(maxsize=1)
     def load_query(part):
-        x, y, lengths = unpack(Dataset_original(args, flag=part, **scalers))
+        x, y, lengths = read(Dataset_original(args, flag=part, **scalers), part)
         return x, y, lengths, trace_predictions(*reference, x) if traces else None
 
     return dataset, reference, load_query
@@ -101,9 +113,7 @@ def summarize(blocks, names, weights):
 
 
 def print_weights(seed, plan, names):
-    labels = ("Global", "1-10", "11-30", "31-100")
-    for label, weights in zip(labels, [plan["Global"], *plan["Segmented"]]):
-        active = {n: float(w) for n, w in zip(names, weights) if w}
+    for label, active in named_weights(plan, names).items():
         print("Validation weights", seed, label, active, flush=True)
 
 
@@ -113,11 +123,12 @@ def run_expanded(args, seeds):
     from models import TraceExpanded
 
     torch.set_num_threads(2)
+    output_dir = getattr(args, "output_dir", None)
     names = ("FadeNet",) if args.fade else TRACE_NAMES + TREE_NAMES + TraceExpanded.EXPANDED_NAMES
     fixed = args.dataset == "MIX_large" and args.seed is None
     order = (2021, 42, 2024) if fixed else seeds
     splits, fitted, validation, plans = {}, {}, {}, {}
-    choices = None
+    choices, files = {}, {}
 
     def block(split, part, seed, extra):
         if args.fade:
@@ -129,18 +140,20 @@ def run_expanded(args, seeds):
 
     for seed in order:
         if not fixed or seed == 2021:
-            split = load_split(args.root_path, args.dataset, seed, traces=not args.fade)
+            files[seed] = {}
+            options = {"cell_ids": files[seed]} if output_dir else {}
+            split = load_split(args.root_path, args.dataset, seed, traces=not args.fade, **options)
         splits[seed] = split
         selected, pred, fitted[seed] = TraceExpanded.fit(
             split[1], split[2]("val")[:3], seed, args.dataset,
-            choices=choices if fixed else None, fade_only=args.fade,
+            choices=choices.get(2021) if fixed else None, fade_only=args.fade,
         )
         print("Validation choices", seed, selected, flush=True)
         if fixed and seed != 2021:
-            if selected != choices:
+            if selected != choices[2021]:
                 raise ValueError("Fixed-split choices changed between seeds")
             continue
-        choices = selected
+        choices[seed] = selected
         validation[seed] = block(split, "val", seed, pred)
         if args.expanded:
             plans[seed] = fit_blends([validation[seed]])
@@ -150,6 +163,8 @@ def run_expanded(args, seeds):
     summarize(validation, names, plans)
     if fixed and plans:
         plans = dict.fromkeys(seeds, plans[2021])
+    if output_dir:
+        write_validation(output_dir, args.dataset, seeds, names, choices, plans)
     test = {}
     for seed in seeds:
         split = splits[seed]
@@ -158,11 +173,15 @@ def run_expanded(args, seeds):
         test[seed] = block(split, "test", seed, extra)
     print("Test: seed, model, prefixes, MAPE, 15%-Acc")
     summarize(test, names, plans)
+    if output_dir:
+        ids = {s: files[2021 if fixed else s]["test"] for s in seeds}
+        write_test(output_dir, args.dataset, test, names, ids, plans)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root_path", default="./dataset")
+    parser.add_argument("--output_dir", type=Path, help="Empty directory for validation.json and per-cell test.csv")
     parser.add_argument("--dataset", choices=DATASETS, default="CALB")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ensemble", action="store_true", help="Also fit both validation blends")
@@ -172,6 +191,9 @@ def main():
     parser.add_argument("--cpmlp", help="CPMLP checkpoint directory, use {seed} for multiple runs")
     parser.add_argument("--cptransformer", help="CPTransformer checkpoint directory, same convention")
     args = parser.parse_args()
+    if args.output_dir and args.output_dir.exists():
+        if not args.output_dir.is_dir() or any(args.output_dir.iterdir()):
+            parser.error("Choose an empty --output_dir to keep previous results intact")
     seeds = (args.seed,) if args.seed else SEEDS
     paths = {"CPMLP": args.cpmlp, "CPTransformer": args.cptransformer}
     checkpoints = {name: path for name, path in paths.items() if path}
@@ -190,7 +212,11 @@ def main():
     names += tuple(checkpoints)
     fixed_split = args.dataset == "MIX_large" and not args.seed
     tuning = (2021,) if fixed_split else seeds
-    splits = {s: load_split(args.root_path, args.dataset, s) for s in tuning}
+    splits, files = {}, {}
+    for s in tuning:
+        files[s] = {}
+        options = {"cell_ids": files[s]} if args.output_dir else {}
+        splits[s] = load_split(args.root_path, args.dataset, s, **options)
 
     def predict(part, seed):
         split = splits[2021 if fixed_split else seed]
@@ -208,9 +234,14 @@ def main():
         if fixed_split:
             weights = dict.fromkeys(seeds, weights[2021])
 
+    if args.output_dir:
+        write_validation(args.output_dir, args.dataset, seeds, names, {}, weights)
     test = {s: predict("test", s) for s in seeds}
     print("Test: seed, model, prefixes, MAPE, 15%-Acc")
     summarize(test, names, weights)
+    if args.output_dir:
+        ids = {s: files[2021 if fixed_split else s]["test"] for s in seeds}
+        write_test(args.output_dir, args.dataset, test, names, ids, weights)
 
 
 if __name__ == "__main__":
