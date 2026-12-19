@@ -2,6 +2,8 @@
 
 TraceKernel predicts total cycle life from the first k processed cycles of a cell.
 The default evaluation runs on CPU and uses BatteryLife's loader, split lists and life labels.
+See [FadeNet and the expanded ensemble](FadeNet.md) for the additional training modes
+and matched v12 results, including the cell-level confidence intervals.
 
 ## Try it on CALB
 

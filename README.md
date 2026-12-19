@@ -132,9 +132,13 @@ sh ./train_eval_scripts/CPTransformer.sh
 ```
 
 You can also run [TraceKernel and its ensembles](./assets/TraceKernel.md) on CALB using a CPU.
+The [FadeNet guide](./assets/FadeNet.md) covers the standalone network, the expanded
+ensemble and paired comparisons against CPMLP and CPTransformer on processed v12.
 
 ```sh
 sh ./train_eval_scripts/TraceKernel.sh CALB
+python evaluate_trace.py --dataset CALB --fade
+python evaluate_trace.py --dataset CALB --expanded
 ```
 
 ### Evaluate the model
